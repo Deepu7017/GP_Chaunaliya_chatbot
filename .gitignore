@@ -1,0 +1,11 @@
+.env
+my_venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+chat_logs.csv
+.streamlit/secrets.toml
+.DS_Store
+Thumbs.db
