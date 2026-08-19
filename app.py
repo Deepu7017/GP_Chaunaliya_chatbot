@@ -1,10 +1,10 @@
 import os
-import csv
 from datetime import datetime
 
 import streamlit as st
 import pandas as pd
 from dotenv import load_dotenv
+from pymongo import MongoClient
 
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
@@ -17,8 +17,34 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 load_dotenv()
 
-LOG_FILE = "chat_logs.csv"
 MEMORY_SIZE = 3
+SYLLABUS_DIR = "syllabus"
+
+
+@st.cache_resource
+def get_mongo_collection():
+    """
+    Connects to MongoDB Atlas once (cached) and returns the
+    collection where chat logs are stored permanently.
+    """
+    client = MongoClient(os.getenv("MONGODB_URI"))
+    db = client["ugip_chatbot"]
+    return db["chat_logs"]
+
+
+@st.cache_resource
+def get_admissions_collection():
+    """
+    Returns the MongoDB collection where admission inquiry
+    form submissions are stored permanently.
+    """
+    client = MongoClient(os.getenv("MONGODB_URI"))
+    db = client["ugip_chatbot"]
+    return db["admission_applications"]
+
+
+chat_logs_collection = get_mongo_collection()
+admissions_collection = get_admissions_collection()
 
 
 @st.cache_resource
@@ -115,22 +141,42 @@ def get_sources(documents) -> list[str]:
     return sources
 
 
+def get_syllabus_path(semester: int, branch: str = None) -> str:
+    """
+    Sem 1 and 2 share one common PDF. Sem 3-6 are branch-specific.
+    """
+    if semester in (1, 2):
+        return os.path.join(SYLLABUS_DIR, "Sem1_2_Common.pdf")
+    return os.path.join(SYLLABUS_DIR, f"{branch}_Sem{semester}.pdf")
+
+
+def save_admission_application(data: dict):
+    """
+    Saves an admission inquiry form submission permanently to MongoDB.
+    """
+    now = datetime.now()
+    data["date"] = now.strftime("%d/%b/%Y")
+    data["time"] = now.strftime("%H:%M:%S")
+    data["sort_key"] = now
+    admissions_collection.insert_one(data)
+
+
 def log_interaction(question: str, answer: str, sources: list[str]):
     """
-    Appends every question + answer to a CSV file so you (the admin)
-    can see everything users have asked, with timestamps.
+    Saves every question + answer permanently to MongoDB Atlas so you
+    (the admin) can see everything users have asked, with date and time
+    stored as separate fields. This data survives even if the app
+    restarts or redeploys.
     """
-    file_exists = os.path.isfile(LOG_FILE)
-    with open(LOG_FILE, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["timestamp", "question", "answer", "sources"])
-        writer.writerow([
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            question,
-            answer,
-            ", ".join(sources)
-        ])
+    now = datetime.now()
+    chat_logs_collection.insert_one({
+        "date": now.strftime("%d/%b/%Y"),
+        "time": now.strftime("%H:%M:%S"),
+        "question": question,
+        "answer": answer,
+        "sources": ", ".join(sources),
+        "sort_key": now  # actual datetime, used only for correct sorting
+    })
 
 
 def get_answer(question: str, history) -> tuple[str, list[str]]:
@@ -332,13 +378,93 @@ st.markdown("""
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+if "show_syllabus" not in st.session_state:
+    st.session_state.show_syllabus = False
+
+if "show_admission" not in st.session_state:
+    st.session_state.show_admission = False
+
+# Home button — visible whenever a conversation is in progress
+if st.session_state.messages or st.session_state.show_syllabus or st.session_state.show_admission:
+    if st.button("🏠 Home", key="home_btn_top"):
+        st.session_state.messages = []
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.rerun()
+
+# ---------------------------------------------------------
+# Syllabus download section
+# ---------------------------------------------------------
+
+if st.session_state.show_syllabus:
+    st.markdown('<div class="hero-heading">📘 Download Syllabus</div>', unsafe_allow_html=True)
+
+    semester = st.selectbox("Select Semester", [1, 2, 3, 4, 5, 6])
+
+    branch = None
+    if semester >= 3:
+        branch = st.selectbox("Select Branch", ["CSE", "Civil"])
+
+    file_path = get_syllabus_path(semester, branch)
+
+    if os.path.isfile(file_path):
+        with open(file_path, "rb") as f:
+            st.download_button(
+                label="⬇️ Download Syllabus PDF",
+                data=f,
+                file_name=os.path.basename(file_path),
+                mime="application/pdf"
+            )
+    else:
+        st.warning("Syllabus for this selection is not available yet.")
+
+# ---------------------------------------------------------
+# Admission inquiry form
+# ---------------------------------------------------------
+
+if st.session_state.show_admission:
+    st.markdown('<div class="hero-heading">🎓 Admission Inquiry Form</div>', unsafe_allow_html=True)
+    st.caption(
+        "Fill this form to express interest in admission. Our college staff will "
+        "contact you for the next steps and required documents."
+    )
+
+    with st.form("admission_form", clear_on_submit=True):
+        full_name = st.text_input("Full Name *")
+        mobile = st.text_input("Mobile Number *")
+        email = st.text_input("Email Address")
+        course = st.selectbox("Course *", ["Computer Science Engineering", "Civil and Environmental Engineering"])
+        entry_type = st.selectbox("Admission Type *", ["Regular (1st Year)", "Lateral Entry"])
+        qualification = st.selectbox(
+            "Highest Qualification *",
+            ["High School (10th)", "Intermediate (12th)", "ITI", "Diploma", "Graduate", "Other"]
+        )
+        message = st.text_area("Message (optional)")
+
+        submitted = st.form_submit_button("Submit Application")
+
+        if submitted:
+            if not full_name or not mobile or not course:
+                st.error("Please fill all required fields marked with *")
+            else:
+                save_admission_application({
+                    "name": full_name,
+                    "mobile": mobile,
+                    "email": email,
+                    "course": course,
+                    "type": entry_type,
+                    "qualification": qualification,
+                    "message": message,
+                })
+                st.success("✅ Your application has been submitted! The college will contact you soon.")
+
 # ---------------------------------------------------------
 # Hero + suggested prompt cards (shown only before first message)
 # ---------------------------------------------------------
 
 clicked_suggestion = None
 
-if not st.session_state.messages:
+if not st.session_state.messages and not st.session_state.show_syllabus and not st.session_state.show_admission:
     st.markdown('<div class="hero-heading">How Can I Help You Today?</div>', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Recommended Prompts</div>', unsafe_allow_html=True)
 
@@ -364,6 +490,30 @@ if not st.session_state.messages:
             )
             if st.button(f"Use this", key=f"chip_{i}"):
                 clicked_suggestion = question
+
+    # Syllabus card — full width, opens the syllabus selection UI instead of chatting
+    st.markdown(
+        """<div class="prompt-card" style="background-color:#fbbf24;">
+                <div>📘 Syllabus</div>
+                <div class="desc">Download semester-wise syllabus PDF</div>
+            </div>""",
+        unsafe_allow_html=True
+    )
+    if st.button("Use this", key="chip_syllabus"):
+        st.session_state.show_syllabus = True
+        st.rerun()
+
+    # Admission form card
+    st.markdown(
+        """<div class="prompt-card" style="background-color:#fb7185;">
+                <div>📝 Apply for Admission</div>
+                <div class="desc">Fill the admission inquiry form</div>
+            </div>""",
+        unsafe_allow_html=True
+    )
+    if st.button("Use this", key="chip_admission"):
+        st.session_state.show_admission = True
+        st.rerun()
 
 # Display previous messages
 for msg in st.session_state.messages:
@@ -416,7 +566,7 @@ st.markdown(
 
 with st.sidebar:
     st.header("Options")
-    if st.button("🧹 Clear conversation"):
+    if st.button("🏠 Home / Clear conversation"):
         st.session_state.messages = []
         st.rerun()
 
@@ -426,10 +576,11 @@ with st.sidebar:
 
     if admin_pass == os.getenv("ADMIN_PASSWORD"):
         st.success("Access granted")
-        if os.path.isfile(LOG_FILE):
-            df = pd.read_csv(LOG_FILE)
+        records = list(chat_logs_collection.find({}, {"_id": 0, "sort_key": 0}).sort("sort_key", -1))
+        if records:
+            df = pd.DataFrame(records)
             st.write(f"Total questions asked: {len(df)}")
-            st.dataframe(df[::-1], use_container_width=True)
+            st.dataframe(df, use_container_width=True)
 
             csv_data = df.to_csv(index=False).encode("utf-8")
             st.download_button(
