@@ -576,20 +576,41 @@ with st.sidebar:
 
     if admin_pass == os.getenv("ADMIN_PASSWORD"):
         st.success("Access granted")
-        records = list(chat_logs_collection.find({}, {"_id": 0, "sort_key": 0}).sort("sort_key", -1))
-        if records:
-            df = pd.DataFrame(records)
-            st.write(f"Total questions asked: {len(df)}")
-            st.dataframe(df, use_container_width=True)
 
-            csv_data = df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "⬇️ Download full log (CSV)",
-                data=csv_data,
-                file_name="chat_logs.csv",
-                mime="text/csv"
-            )
-        else:
-            st.info("No questions logged yet.")
+        tab1, tab2 = st.tabs(["💬 Chat Logs", "📝 Admissions"])
+
+        with tab1:
+            records = list(chat_logs_collection.find({}, {"_id": 0, "sort_key": 0}).sort("sort_key", -1))
+            if records:
+                df = pd.DataFrame(records)
+                st.write(f"Total questions asked: {len(df)}")
+                st.dataframe(df, use_container_width=True)
+
+                csv_data = df.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "⬇️ Download chat logs (CSV)",
+                    data=csv_data,
+                    file_name="chat_logs.csv",
+                    mime="text/csv"
+                )
+            else:
+                st.info("No questions logged yet.")
+
+        with tab2:
+            applications = list(admissions_collection.find({}, {"_id": 0, "sort_key": 0}).sort("sort_key", -1))
+            if applications:
+                df2 = pd.DataFrame(applications)
+                st.write(f"Total applications: {len(df2)}")
+                st.dataframe(df2, use_container_width=True)
+
+                csv_data2 = df2.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "⬇️ Download admissions (CSV)",
+                    data=csv_data2,
+                    file_name="admission_applications.csv",
+                    mime="text/csv"
+                )
+            else:
+                st.info("No admission applications yet.")
     elif admin_pass:
         st.error("Wrong password")
