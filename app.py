@@ -1,6 +1,7 @@
 import os
 import json
 import base64
+import time
 from datetime import datetime
 
 import streamlit as st
@@ -33,6 +34,7 @@ WELCOME_BOT_ANIMATION = "t5d42NEZJZ.json"
 AI_MOTION_ANIMATION = "ai motion.json"
 AI_MOTION_GIF = "ai_motion_gray.gif"
 AI_MOTION_TRANSPARENT = "ai_motion_transparent.webp"
+ADMIN_SESSION_TIMEOUT_SECONDS = 10 * 60
 
 
 @st.cache_resource
@@ -811,12 +813,61 @@ if "show_admission" not in st.session_state:
 if "queued_question" not in st.session_state:
     st.session_state.queued_question = None
 
+if "admin_authenticated" not in st.session_state:
+    st.session_state.admin_authenticated = False
+
+if "admin_panel_enabled" not in st.session_state:
+    st.session_state.admin_panel_enabled = False
+
+if "admin_login_time" not in st.session_state:
+    st.session_state.admin_login_time = None
+
+
+def reset_admin_session(clear_password=True):
+    """Closes the admin panel and clears its authentication state."""
+    st.session_state.admin_authenticated = False
+    st.session_state.admin_panel_enabled = False
+    st.session_state.admin_login_time = None
+    st.session_state.show_admission = False
+    if clear_password:
+        st.session_state.pop("admin_password_input", None)
+
+
+if st.session_state.pop("admin_timed_out", False):
+    st.session_state.pop("admin_password_input", None)
+    st.toast("Admin session expired. Please log in again.", icon="🔒")
+
+
+def expire_admin_session_if_needed():
+    login_time = st.session_state.admin_login_time
+    if (
+        st.session_state.admin_authenticated
+        and login_time is not None
+        and time.time() - login_time >= ADMIN_SESSION_TIMEOUT_SECONDS
+    ):
+        reset_admin_session(clear_password=False)
+        st.session_state.admin_timed_out = True
+        return True
+    return False
+
+
+if hasattr(st, "fragment"):
+    @st.fragment(run_every="15s")
+    def admin_session_timer():
+        if expire_admin_session_if_needed():
+            st.rerun()
+
+    admin_session_timer()
+elif expire_admin_session_if_needed():
+    st.rerun()
+
 # Home button — visible whenever a conversation is in progress
 if st.session_state.messages or st.session_state.show_syllabus or st.session_state.show_admission:
     nav_left, nav_right = st.columns([1, 4])
     with nav_left:
         go_home = st.button("← Back to home", key="home_btn_top")
     if go_home:
+        reset_admin_session()
         st.session_state.messages = []
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
@@ -1002,10 +1053,12 @@ if not st.session_state.messages and not st.session_state.show_syllabus and not 
     service_col1, service_col2 = st.columns(2)
     with service_col1:
         if st.button("📘 Download Semester Syllabus", key="chip_syllabus", use_container_width=True):
+            reset_admin_session()
             st.session_state.show_syllabus = True
             st.rerun()
     with service_col2:
         if st.button("📝 Submit Admission Inquiry", key="chip_admission", use_container_width=True):
+            reset_admin_session()
             st.session_state.show_admission = True
             st.rerun()
 
@@ -1058,6 +1111,7 @@ typed_question = st.chat_input("Ask about admission, fees, courses, syllabus…"
 user_question = typed_question or clicked_suggestion
 
 if user_question:
+    reset_admin_session()
     with st.chat_message("user", avatar="🧑‍🎓"):
         st.markdown(user_question)
     st.session_state.messages.append({"role": "user", "content": user_question})
@@ -1112,6 +1166,7 @@ with st.sidebar:
     )
 
     if st.button("⌂  Home", key="nav_home", use_container_width=True):
+        reset_admin_session()
         st.session_state.messages = []
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
@@ -1119,6 +1174,7 @@ with st.sidebar:
         st.rerun()
 
     if st.button("✦  New Enquiry", key="nav_new", use_container_width=True):
+        reset_admin_session()
         st.session_state.messages = []
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
@@ -1126,28 +1182,33 @@ with st.sidebar:
         st.rerun()
 
     if st.button("▣  Courses", key="nav_courses", use_container_width=True):
+        reset_admin_session()
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
         st.session_state.queued_question = "What courses are offered by the college?"
         st.rerun()
 
     if st.button("🎓  Admissions", key="nav_admission", use_container_width=True):
+        reset_admin_session()
         st.session_state.show_syllabus = False
         st.session_state.show_admission = True
         st.rerun()
 
     if st.button("₹  Fee Structure", key="nav_fees", use_container_width=True):
+        reset_admin_session()
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
         st.session_state.queued_question = "What is the fee structure of the college?"
         st.rerun()
 
     if st.button("📘  Syllabus", key="nav_syllabus", use_container_width=True):
+        reset_admin_session()
         st.session_state.show_admission = False
         st.session_state.show_syllabus = True
         st.rerun()
 
     if st.button("☎  Contact Us", key="nav_contact", use_container_width=True):
+        reset_admin_session()
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
         st.session_state.queued_question = "How can I contact the college?"
@@ -1164,12 +1225,46 @@ with st.sidebar:
         unsafe_allow_html=True
     )
 
-    with st.expander("🔐 Admin access"):
-        admin_pass = st.text_input("Password", type="password", placeholder="Enter admin password")
+    with st.expander("🔐 Admin access", expanded=st.session_state.admin_authenticated):
+        if not st.session_state.admin_authenticated:
+            admin_pass = st.text_input(
+                "Password",
+                type="password",
+                placeholder="Enter admin password",
+                key="admin_password_input",
+            )
 
-    if admin_pass and admin_pass == os.getenv("ADMIN_PASSWORD"):
-        st.success("Access granted")
+            if admin_pass:
+                if admin_pass == os.getenv("ADMIN_PASSWORD"):
+                    st.session_state.admin_authenticated = True
+                    st.session_state.admin_panel_enabled = True
+                    st.session_state.admin_login_time = time.time()
+                    st.session_state.show_admission = False
+                    st.rerun()
+                else:
+                    st.error("Wrong password")
+        else:
+            st.success("Admin access granted")
+            st.caption("Automatically logs out after 10 minutes.")
+            admin_panel_on = st.toggle(
+                "Admin panel ON",
+                key="admin_panel_enabled",
+                help="Turn this off to close the admin panel and log out.",
+            )
 
+            if not admin_panel_on:
+                reset_admin_session()
+                st.rerun()
+
+            if admin_panel_on and st.button(
+                "⏪ Close admin & reset password",
+                key="admin_logout_button",
+                use_container_width=True,
+            ):
+                reset_admin_session()
+                st.rerun()
+
+    if st.session_state.admin_authenticated and st.session_state.admin_panel_enabled:
         tab1, tab2 = st.tabs(["💬 Chat Logs", "📝 Admissions"])
 
         with tab1:
@@ -1205,5 +1300,4 @@ with st.sidebar:
                 )
             else:
                 st.info("No admission applications yet.")
-    elif admin_pass:
-        st.error("Wrong password")
+                
