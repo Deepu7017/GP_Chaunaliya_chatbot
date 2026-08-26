@@ -1,14 +1,23 @@
 import os
+import json
+import base64
 from datetime import datetime
 
 import streamlit as st
 import pandas as pd
 from dotenv import load_dotenv
 from pymongo import MongoClient
+import certifi
+from pymongo.errors import PyMongoError
+
+try:
+    from streamlit_lottie import st_lottie
+except ImportError:
+    st_lottie = None
 
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 
 
 # ---------------------------------------------------------
@@ -19,26 +28,35 @@ load_dotenv()
 
 MEMORY_SIZE = 3
 SYLLABUS_DIR = "syllabus"
+LIVE_CHATBOT_ANIMATION = "Live chatbot.json"
+WELCOME_BOT_ANIMATION = "t5d42NEZJZ.json"
+AI_MOTION_ANIMATION = "ai motion.json"
+AI_MOTION_GIF = "ai_motion_gray.gif"
+AI_MOTION_TRANSPARENT = "ai_motion_transparent.webp"
 
 
 @st.cache_resource
 def get_mongo_collection():
-    """
-    Connects to MongoDB Atlas once (cached) and returns the
-    collection where chat logs are stored permanently.
-    """
-    client = MongoClient(os.getenv("MONGODB_URI"))
+    client = MongoClient(
+        os.getenv("MONGODB_URI"),
+        tls=True,
+        tlsCAFile=certifi.where(),
+        serverSelectionTimeoutMS=5000
+    )
+
     db = client["ugip_chatbot"]
     return db["chat_logs"]
 
 
 @st.cache_resource
 def get_admissions_collection():
-    """
-    Returns the MongoDB collection where admission inquiry
-    form submissions are stored permanently.
-    """
-    client = MongoClient(os.getenv("MONGODB_URI"))
+    client = MongoClient(
+        os.getenv("MONGODB_URI"),
+        tls=True,
+        tlsCAFile=certifi.where(),
+        serverSelectionTimeoutMS=5000
+    )
+
     db = client["ugip_chatbot"]
     return db["admission_applications"]
 
@@ -61,8 +79,8 @@ def load_pipeline():
 
     retriever = vector_db.as_retriever(search_kwargs={"k": 3})
 
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-flash-latest",
+    llm = ChatGroq(
+        model="openai/gpt-oss-20b",
         temperature=0
     )
 
@@ -75,6 +93,68 @@ retriever, llm = load_pipeline()
 # ---------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------
+
+@st.cache_data
+def load_lottie_file(filename: str):
+    """Loads a Lottie JSON stored beside app.py."""
+    file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+
+    try:
+        with open(file_path, "r", encoding="utf-8") as animation_file:
+            return json.load(animation_file)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def render_lottie(animation_data, height: int, key: str, width=None):
+    """Renders an animation when streamlit-lottie and the JSON are available."""
+    if st_lottie is not None and animation_data is not None:
+        st_lottie(
+            animation_data,
+            height=height,
+            width=width,
+            key=key,
+            loop=True,
+            quality="high",
+        )
+
+
+def render_ai_motion(width: int, fallback_key: str):
+    """Renders the transparent orb without a white component background."""
+    transparent_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        AI_MOTION_TRANSPARENT,
+    )
+    gif_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        AI_MOTION_GIF,
+    )
+
+    if os.path.isfile(transparent_path):
+        with open(transparent_path, "rb") as animation_file:
+            encoded_animation = base64.b64encode(
+                animation_file.read()
+            ).decode("ascii")
+
+        st.markdown(
+            f'''<div style="width:100%;display:flex;justify-content:center;
+                    align-items:center;background:transparent;overflow:hidden;">
+                    <img src="data:image/webp;base64,{encoded_animation}"
+                    alt="AI assistant animation"
+                    style="display:block;width:{width}px;height:{width}px;
+                    object-fit:contain;background:transparent;" />
+                </div>''',
+            unsafe_allow_html=True,
+        )
+    elif os.path.isfile(gif_path):
+        st.image(gif_path, width=width)
+    else:
+        render_lottie(
+            ai_motion_animation,
+            height=width,
+            width=width,
+            key=fallback_key,
+        )
 
 def extract_text(response_content) -> str:
     if isinstance(response_content, str):
@@ -152,32 +232,46 @@ def get_syllabus_path(semester: int, branch: str = None) -> str:
 
 def save_admission_application(data: dict):
     """
-    Saves an admission inquiry form submission permanently to MongoDB.
+    Admission application ko MongoDB mein safely save karta hai.
     """
     now = datetime.now()
+
     data["date"] = now.strftime("%d/%b/%Y")
     data["time"] = now.strftime("%H:%M:%S")
     data["sort_key"] = now
-    admissions_collection.insert_one(data)
 
+    try:
+        admissions_collection.insert_one(data)
+        return True
+
+    except PyMongoError as error:
+        print(f"MongoDB admission save failed: {error}")
+        return False
+    
 
 def log_interaction(question: str, answer: str, sources: list[str]):
     """
-    Saves every question + answer permanently to MongoDB Atlas so you
-    (the admin) can see everything users have asked, with date and time
-    stored as separate fields. This data survives even if the app
-    restarts or redeploys.
+    MongoDB available hone par chat save karta hai.
+    MongoDB connect na hone par chatbot ko crash nahi hone deta.
     """
     now = datetime.now()
-    chat_logs_collection.insert_one({
-        "date": now.strftime("%d/%b/%Y"),
-        "time": now.strftime("%H:%M:%S"),
-        "question": question,
-        "answer": answer,
-        "sources": ", ".join(sources),
-        "sort_key": now  # actual datetime, used only for correct sorting
-    })
 
+    try:
+        chat_logs_collection.insert_one({
+            "date": now.strftime("%d/%b/%Y"),
+            "time": now.strftime("%H:%M:%S"),
+            "question": question,
+            "answer": answer,
+            "sources": ", ".join(sources),
+            "sort_key": now
+        })
+
+        return True
+
+    except PyMongoError as error:
+        print(f"MongoDB chat logging failed: {error}")
+        return False
+    
 
 def get_answer(question: str, history) -> tuple[str, list[str]]:
     documents = retriever.invoke(question)
@@ -214,110 +308,124 @@ def get_answer(question: str, history) -> tuple[str, list[str]]:
 st.set_page_config(
     page_title="AI Chatbot - UGIP Chaunaliya",
     page_icon="🎓",
-    layout="centered",
+    layout="wide",
     initial_sidebar_state="expanded",
 )
 
+live_chatbot_animation = load_lottie_file(LIVE_CHATBOT_ANIMATION)
+welcome_bot_animation = load_lottie_file(WELCOME_BOT_ANIMATION)
+ai_motion_animation = load_lottie_file(AI_MOTION_ANIMATION)
+
 # ---------------------------------------------------------
-# Custom CSS — dark theme inspired by reference design
+# Custom CSS — clean, official college-portal theme
 # ---------------------------------------------------------
 
 st.markdown("""
 <style>
-    /* Overall dark background */
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+    :root {
+        --navy: #0b2545;
+        --navy-2: #123b68;
+        --gold: #d7a91e;
+        --ink: #142033;
+        --muted: #667085;
+        --line: #e5eaf0;
+        --surface: #ffffff;
+    }
+
+    html, body, [class*="css"] { font-family: "Inter", sans-serif; }
+
     .stApp {
-        background-color: #14141f;
-        color: #f1f1f5;
+        background:
+            radial-gradient(circle at 90% 2%, rgba(215,169,30,.10), transparent 22rem),
+            linear-gradient(180deg, #f8fafc 0%, #f3f6fa 100%);
+        color: var(--ink);
     }
 
-    /* Hide default Streamlit chrome for a cleaner app-like feel */
-    header[data-testid="stHeader"] {
-        background: transparent;
-    }
+    header[data-testid="stHeader"] { background: transparent; }
+    .block-container { max-width: 1180px; padding-top: 1.2rem; padding-bottom: 6.5rem; }
 
-    /* Top title header */
-    .app-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 0.5rem 0 1rem 0;
+    .college-header {
+        position: relative;
+        overflow: hidden;
+        background: linear-gradient(125deg, #081f3c 0%, #123c68 100%);
+        padding: 1.6rem 1.8rem;
+        border: 1px solid rgba(255,255,255,.08);
+        border-radius: 22px;
+        box-shadow: 0 18px 45px rgba(11,37,69,.18);
+        margin-bottom: 1.3rem;
     }
-    .app-header .title {
-        font-size: 1.1rem;
-        font-weight: 700;
-        color: #f1f1f5;
+    .college-header:after {
+        content: ""; position: absolute; width: 230px; height: 230px;
+        right: -70px; top: -100px; border-radius: 50%;
+        border: 35px solid rgba(215,169,30,.12);
     }
-    .app-header .avatar {
-        width: 36px;
-        height: 36px;
-        border-radius: 50%;
-        background: linear-gradient(135deg, #f59e0b, #ef4444);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 1.1rem;
+    .brand-row { display:flex; align-items:center; gap:14px; position:relative; z-index:1; }
+    .brand-mark {
+        width:52px; height:52px; border-radius:15px; display:grid; place-items:center;
+        font-size:1.55rem; background:rgba(255,255,255,.11); border:1px solid rgba(255,255,255,.14);
+    }
+    .college-header .title {
+        color: #ffffff;
+        font-size: clamp(1.05rem, 2.2vw, 1.55rem);
+        font-weight: 800;
+        margin: 0;
+    }
+    .college-header .subtitle {
+        color: #cfdaea; font-size: .83rem; margin-top: 4px;
+    }
+    .status-row { display:flex; gap:8px; flex-wrap:wrap; margin-top:1rem; position:relative; z-index:1; }
+    .status-pill {
+        color:#eaf1f8; background:rgba(255,255,255,.09); border:1px solid rgba(255,255,255,.12);
+        padding:5px 10px; border-radius:999px; font-size:.72rem; font-weight:600;
+    }
+    .status-dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#4ade80; margin-right:6px; }
+
+    .welcome-card {
+        background:rgba(255,255,255,.78); border:1px solid rgba(226,232,240,.9);
+        padding:1.25rem 1.35rem; border-radius:18px; margin:.35rem 0 1rem;
+        box-shadow:0 8px 25px rgba(15,23,42,.05); backdrop-filter:blur(8px);
+    }
+    .welcome-title { color:var(--navy); font-size:1.35rem; font-weight:800; margin:0 0 5px; }
+    .welcome-copy { color:var(--muted); font-size:.88rem; margin:0; }
+
+    .view-panel {
+        background:#fff; border:1px solid var(--line); border-radius:18px;
+        padding:1.2rem 1.25rem; box-shadow:0 8px 25px rgba(15,23,42,.05); margin-top:.7rem;
     }
 
     .hero-heading {
-        font-size: 1.6rem;
-        font-weight: 800;
-        color: #ffffff;
-        margin: 0.6rem 0 1.2rem 0;
+        font-size:1.2rem; font-weight:800; color:var(--navy); margin:.25rem 0 .2rem;
     }
 
     .section-label {
-        font-size: 1rem;
-        font-weight: 700;
-        color: #f1f1f5;
-        margin: 1.2rem 0 0.6rem 0;
-    }
-
-    /* Prompt cards */
-    .prompt-card {
-        border-radius: 16px;
-        padding: 1rem;
-        height: 118px;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        color: #10131a;
-        font-weight: 700;
-        font-size: 0.9rem;
-        margin-bottom: 0.7rem;
-    }
-    .prompt-card .desc {
-        font-weight: 400;
-        font-size: 0.72rem;
-        opacity: 0.75;
+        font-size:.76rem; font-weight:700; color:#667085; text-transform:uppercase;
+        letter-spacing:1px; margin:1.1rem 0 .65rem;
     }
 
     .stButton>button {
-        border-radius: 20px !important;
-        border: none !important;
-        background-color: rgba(255,255,255,0.08) !important;
-        color: #f1f1f5 !important;
-        font-size: 0.82rem !important;
-        padding: 0.4rem 0.9rem !important;
-        width: 100%;
+        min-height:54px; border-radius:14px !important; border:1px solid #dde5ee !important;
+        background:#fff !important; color:var(--navy) !important; font-size:.86rem !important;
+        font-weight:700 !important; padding:.72rem .9rem !important; width:100%;
+        box-shadow:0 5px 14px rgba(15,23,42,.045); transition:all .18s ease !important;
     }
     .stButton>button:hover {
-        background-color: rgba(255,255,255,0.18) !important;
+        color:#fff !important; background:linear-gradient(120deg,var(--navy),var(--navy-2)) !important;
+        border-color:var(--navy) !important; transform:translateY(-2px); box-shadow:0 10px 22px rgba(11,37,69,.16);
     }
 
-    /* Chat message bubbles */
-    div[data-testid="stChatMessage"] {
-        background-color: transparent;
-    }
+    div[data-testid="stChatMessage"] { background:transparent; padding:.35rem 0; }
     div[data-testid="stChatMessageContent"] {
-        border-radius: 16px !important;
-        padding: 0.6rem 0.9rem !important;
-        background-color: #1d1f2b !important;
+        border-radius:16px 16px 16px 4px !important; padding:.75rem 1rem !important;
+        background:#fff !important; border:1px solid var(--line) !important;
+        box-shadow:0 5px 16px rgba(15,23,42,.04);
     }
     div[data-testid="stChatMessageContent"] p,
     div[data-testid="stChatMessageContent"] li,
     div[data-testid="stChatMessageContent"] span,
     div[data-testid="stChatMessageContent"] strong {
-        color: #f1f1f5 !important;
+        color: var(--ink) !important;
         opacity: 1 !important;
     }
 
@@ -326,39 +434,354 @@ st.markdown("""
         flex-direction: row-reverse;
     }
     div[data-testid="stChatMessage"]:has(div[data-testid="stChatMessageAvatarUser"]) div[data-testid="stChatMessageContent"] {
-        background-color: #3182ce !important;
+        background:linear-gradient(125deg,var(--navy),var(--navy-2)) !important;
+        border: none !important;
         margin-left: auto;
+        border-radius:16px 16px 4px 16px !important;
     }
     div[data-testid="stChatMessage"]:has(div[data-testid="stChatMessageAvatarUser"]) div[data-testid="stChatMessageContent"] p {
         color: #ffffff !important;
     }
 
-    /* Chat input pill */
     div[data-testid="stChatInput"] {
-        border-radius: 24px !important;
-        background-color: #ffffff !important;
-        border: 1px solid #2c2f3f !important;
+        border-radius:16px !important; background:#fff !important; border:1px solid #d9e2ec !important;
+        box-shadow:0 12px 35px rgba(11,37,69,.10) !important;
     }
     div[data-testid="stChatInput"] textarea,
     div[data-testid="stChatInput"] textarea *,
     div[data-testid="stChatInputTextArea"],
     section[data-testid="stChatInput"] textarea {
-        color: #000000 !important;
-        -webkit-text-fill-color: #000000 !important;
+        color: #1a1a1a !important;
+        -webkit-text-fill-color: #1a1a1a !important;
         background-color: transparent !important;
-        caret-color: #000000 !important;
+        caret-color: #1a1a1a !important;
     }
     div[data-testid="stChatInput"] textarea::placeholder {
-        color: #6b7280 !important;
-        -webkit-text-fill-color: #6b7280 !important;
+        color: #9ca3af !important;
+        -webkit-text-fill-color: #9ca3af !important;
         opacity: 1 !important;
     }
 
     .footer-note {
-        text-align: center;
-        color: #5f6272;
-        font-size: 0.72rem;
-        margin-top: 1.5rem;
+        text-align:center; color:#98a2b3; font-size:.72rem; margin-top:1.25rem;
+    }
+
+    section[data-testid="stSidebar"] { background:#f8fafc; border-right:1px solid var(--line); }
+    div[data-baseweb="select"] > div, .stTextInput input, .stTextArea textarea {
+        border-radius:12px !important; border-color:#dce4ed !important;
+    }
+
+    @media (max-width: 700px) {
+        .block-container { padding: .8rem .75rem 6rem; }
+        .college-header { border-radius:18px; padding:1.15rem; }
+        .brand-mark { width:44px; height:44px; border-radius:13px; }
+        .college-header .subtitle { font-size:.72rem; }
+        div[data-testid="column"] { min-width:calc(50% - .5rem) !important; }
+        .stButton>button { min-height:50px; padding:.55rem .5rem !important; font-size:.78rem !important; }
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# Final portal-theme overrides. Kept separate so Streamlit-version-specific
+# selectors can be adjusted without touching the base component styles.
+st.markdown("""
+<style>
+    :root {
+        --portal-blue: #0a3470;
+        --portal-blue-2: #0f4a93;
+        --portal-pale: #edf5ff;
+        --portal-border: #dfe7f1;
+    }
+
+    .stApp { background: #f4f7fb; }
+    header[data-testid="stHeader"] { background: transparent; }
+    .block-container {
+        max-width: 1260px;
+        padding: .75rem 1.6rem 7rem;
+    }
+
+    .announcement-bar {
+        min-height: 42px;
+        background: linear-gradient(90deg, #082d65, #0b438b);
+        border-radius: 0 0 13px 13px;
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        padding: 8px 16px;
+        margin-bottom: 18px;
+        box-shadow: 0 8px 24px rgba(10,52,112,.13);
+        font-size: .76rem;
+        font-weight: 600;
+    }
+    .announcement-badge {
+        background: #fff;
+        color: var(--portal-blue);
+        border-radius: 8px;
+        padding: 5px 12px;
+        font-weight: 800;
+        box-shadow: 0 3px 9px rgba(0,0,0,.12);
+    }
+
+    .portal-hero {
+        position: relative;
+        min-height: 178px;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        background: linear-gradient(115deg, #ffffff 0%, #ffffff 56%, #eaf3ff 100%);
+        border: 1px solid var(--portal-border);
+        border-radius: 20px;
+        padding: 26px 30px;
+        box-shadow: 0 12px 35px rgba(16,43,79,.07);
+        margin-bottom: 15px;
+    }
+    .hero-content { position: relative; z-index: 2; max-width: 68%; }
+    .hero-eyebrow {
+        color: #0d8b63; font-size: .74rem; font-weight: 800;
+        letter-spacing: .08em; text-transform: uppercase; margin-bottom: 8px;
+    }
+    .portal-hero h1 {
+        color: #112a4e; font-size: clamp(1.45rem, 3vw, 2.05rem);
+        line-height: 1.15; letter-spacing: -.035em; margin: 0 0 9px; font-weight: 800;
+    }
+    .portal-hero p { color: #66758a; margin: 0; font-size: .88rem; line-height: 1.6; }
+    .lottie-hero-copy {
+        min-height: 168px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: 18px 10px 18px 16px;
+    }
+    .lottie-welcome-wrap {
+        background:#fff; border:1px solid var(--portal-border); border-radius:16px;
+        padding:7px 10px; box-shadow:0 8px 22px rgba(16,43,79,.045); margin-top:11px;
+    }
+    .assistant-copy-card {
+        min-height: 92px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: 10px 12px;
+    }
+    .assistant-copy-card .assistant-label {
+        color: var(--portal-blue);
+        font-size: .76rem;
+        font-weight: 800;
+        margin-bottom: 5px;
+    }
+    .assistant-copy-card p {
+        color: #52657d;
+        font-size: .83rem;
+        line-height: 1.55;
+        margin: 0;
+    }
+    .admission-hero-copy {
+        min-height: 126px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: 15px 12px 15px 18px;
+    }
+    .admission-hero-copy .hero-heading { font-size: 1.3rem; }
+    .conversation-header-copy {
+        min-height: 82px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: 10px 12px 10px 17px;
+    }
+    .conversation-header-copy .conversation-title {
+        color: #15355f;
+        font-size: 1.05rem;
+        font-weight: 800;
+        margin-bottom: 4px;
+    }
+    .conversation-header-copy p {
+        color: #6c7c90;
+        font-size: .76rem;
+        margin: 0;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.lottie-hero-copy) {
+        background: #f4f7fb !important;
+        border-color: #dbe4ef !important;
+        border-radius: 20px !important;
+        box-shadow: 0 12px 35px rgba(16,43,79,.07);
+        overflow: hidden;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.lottie-hero-copy) iframe {
+        width: 168px !important;
+        max-width: 168px !important;
+        height: 168px !important;
+        background: #f4f7fb !important;
+        border-radius: 18px;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.lottie-hero-copy)
+    div[data-testid="stCustomComponentV1"],
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.lottie-hero-copy)
+    div[data-testid="stElementContainer"]:has(iframe) {
+        width: min(168px, 100%) !important;
+        max-width: 168px !important;
+        height: 168px !important;
+        margin-left: auto !important;
+        margin-right: auto !important;
+        overflow: hidden !important;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.admission-hero-copy) {
+        background: #f4f7fb !important;
+        border-color: #dbe4ef !important;
+        border-radius: 18px !important;
+        box-shadow: 0 10px 28px rgba(16,43,79,.06);
+        overflow: hidden;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.admission-hero-copy) iframe {
+        width: 126px !important;
+        max-width: 126px !important;
+        height: 126px !important;
+        background: #f4f7fb !important;
+        border-radius: 16px;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.admission-hero-copy)
+    div[data-testid="stCustomComponentV1"],
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.admission-hero-copy)
+    div[data-testid="stElementContainer"]:has(iframe) {
+        width: min(126px, 100%) !important;
+        max-width: 126px !important;
+        height: 126px !important;
+        margin-left: auto !important;
+        margin-right: auto !important;
+        overflow: hidden !important;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.conversation-header-copy) {
+        background: #f4f7fb !important;
+        border-color: #dbe4ef !important;
+        border-radius: 17px !important;
+        box-shadow: 0 8px 24px rgba(16,43,79,.055);
+        overflow: hidden;
+        margin-bottom: 10px;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.conversation-header-copy) iframe {
+        width: 82px !important;
+        max-width: 82px !important;
+        height: 82px !important;
+        background: #f4f7fb !important;
+        border-radius: 14px;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.conversation-header-copy)
+    div[data-testid="stCustomComponentV1"],
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.conversation-header-copy)
+    div[data-testid="stElementContainer"]:has(iframe) {
+        width: min(82px, 100%) !important;
+        max-width: 82px !important;
+        height: 82px !important;
+        margin-left: auto !important;
+        margin-right: auto !important;
+        overflow: hidden !important;
+    }
+    section[data-testid="stSidebar"] iframe {
+        background: #ffffff !important;
+        border-radius: 16px;
+    }
+    div[data-testid="stCustomComponentV1"] {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+    }
+    .bot-art {
+        position: absolute; right: 4%; bottom: -10px; width: 230px; height: 170px;
+        display: grid; place-items: center;
+    }
+    .bot-glow {
+        position: absolute; width: 145px; height: 145px; border-radius: 50%;
+        background: radial-gradient(circle, #ddecff 0%, rgba(221,236,255,.15) 65%, transparent 66%);
+    }
+    .bot-head {
+        position: relative; z-index: 2; width: 94px; height: 72px; border-radius: 30px;
+        background: linear-gradient(145deg, #fff, #dceaff); border: 5px solid #9dbde5;
+        box-shadow: 0 15px 30px rgba(24,72,132,.2);
+    }
+    .bot-face {
+        position: absolute; inset: 12px 10px; border-radius: 20px;
+        background: linear-gradient(145deg, #092b61, #0c4e9d);
+    }
+    .bot-eye { position:absolute; top:15px; width:10px; height:16px; border-radius:8px; background:#7fe3ff; box-shadow:0 0 10px #7fe3ff; }
+    .bot-eye.left { left:17px; } .bot-eye.right { right:17px; }
+    .bot-smile { position:absolute; left:25px; bottom:11px; width:24px; height:9px; border-bottom:3px solid #7fe3ff; border-radius:0 0 20px 20px; }
+    .bot-body { position:absolute; z-index:1; top:102px; width:75px; height:63px; border-radius:28px 28px 12px 12px; background:linear-gradient(145deg,#fff,#cfe1f8); border:4px solid #a6c2e4; }
+    .bot-antenna { position:absolute; z-index:3; top:-17px; left:43px; width:4px; height:18px; background:#6f9dce; }
+    .bot-antenna:before { content:""; position:absolute; width:9px; height:9px; left:-3px; top:-5px; border-radius:50%; background:#2d87dc; box-shadow:0 0 9px #58b7ff; }
+
+    .quick-panel {
+        background: #fff;
+        border: 1px solid var(--portal-border);
+        border-radius: 18px;
+        padding: 15px 16px 8px;
+        box-shadow: 0 10px 28px rgba(16,43,79,.055);
+        margin-bottom: 13px;
+    }
+    .quick-title { color:#253a56; font-size:.78rem; font-weight:800; margin-bottom:1px; }
+
+    div[data-testid="stHorizontalBlock"] { gap: .65rem; }
+    .stButton>button {
+        min-height: 58px;
+        border-radius: 13px !important;
+        border: 1px solid #e2e9f2 !important;
+        color: #1f3859 !important;
+        background: #fff !important;
+        font-size: .76rem !important;
+        font-weight: 700 !important;
+        box-shadow: 0 4px 12px rgba(16,43,79,.035);
+    }
+    .stButton>button:hover {
+        color: var(--portal-blue) !important;
+        background: #edf5ff !important;
+        border-color: #aacaf1 !important;
+        transform: translateY(-2px);
+    }
+
+    div[data-testid="stChatMessage"] { max-width: 860px; }
+    div[data-testid="stChatMessageContent"] {
+        background:#fff !important; border-color:#e1e8f1 !important;
+        box-shadow:0 7px 20px rgba(16,43,79,.05) !important;
+    }
+    div[data-testid="stChatInput"] {
+        max-width: 900px; margin: 0 auto;
+        border-radius: 15px !important; border:1px solid #ccd9e8 !important;
+        box-shadow:0 12px 30px rgba(16,43,79,.11) !important;
+    }
+
+    section[data-testid="stSidebar"] {
+        background: #fff;
+        border-right: 1px solid #dfe7f1;
+        box-shadow: 7px 0 25px rgba(16,43,79,.035);
+    }
+    section[data-testid="stSidebar"] > div { padding-top: 1rem; }
+    .sidebar-brand { display:flex; align-items:center; gap:10px; padding:4px 2px 14px; border-bottom:1px solid #e7edf4; margin-bottom:11px; }
+    .sidebar-logo { width:42px; height:42px; border-radius:12px; display:grid; place-items:center; color:#fff; font-size:1.25rem; background:linear-gradient(145deg,#082d65,#1557a4); box-shadow:0 7px 15px rgba(10,52,112,.2); }
+    .sidebar-name { color:#132d52; font-size:.91rem; font-weight:800; line-height:1.15; }
+    .sidebar-sub { color:#7b8798; font-size:.65rem; margin-top:3px; }
+    section[data-testid="stSidebar"] .stButton>button { min-height:42px; text-align:left; justify-content:flex-start; box-shadow:none; font-size:.78rem !important; }
+    .sidebar-section { color:#8b97a8; font-size:.65rem; font-weight:800; letter-spacing:.08em; text-transform:uppercase; margin:17px 2px 8px; }
+    .sidebar-help { background:#f5f8fc; border:1px solid #e2e9f2; border-radius:12px; padding:10px 11px; color:#6e7d91; font-size:.67rem; line-height:1.5; margin:13px 0; }
+
+    @media (max-width: 900px) {
+        .block-container { padding: .55rem .8rem 6.5rem; }
+        .announcement-bar { border-radius: 0 0 10px 10px; margin-bottom:10px; font-size:.68rem; }
+        .portal-hero { min-height:165px; padding:20px; border-radius:16px; }
+        .hero-content { max-width:64%; }
+        .portal-hero p { font-size:.76rem; }
+        .bot-art { right:-2%; transform:scale(.78); transform-origin:right bottom; }
+    }
+
+    @media (max-width: 650px) {
+        .announcement-bar { justify-content:space-between; gap:8px; padding:7px 9px; }
+        .portal-hero { min-height:178px; align-items:flex-start; padding:18px 16px; }
+        .hero-content { max-width:67%; }
+        .portal-hero h1 { font-size:1.25rem; }
+        .bot-art { right:-13%; bottom:-17px; transform:scale(.62); }
+        div[data-testid="column"] { min-width: calc(33.33% - .6rem) !important; }
+        .stButton>button { min-height:62px; font-size:.7rem !important; padding:.45rem .3rem !important; }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -368,9 +791,10 @@ st.markdown("""
 # ---------------------------------------------------------
 
 st.markdown("""
-<div class="app-header">
-    <div class="title">🎓 UGIP AI Chatbot</div>
-    <div class="avatar">🎓</div>
+<div class="announcement-bar">
+    <span>📢 Admissions Open 2026–27</span>
+    <span class="announcement-badge">Ask the AI Assistant</span>
+    <span>● Online</span>
 </div>
 """, unsafe_allow_html=True)
 
@@ -384,9 +808,15 @@ if "show_syllabus" not in st.session_state:
 if "show_admission" not in st.session_state:
     st.session_state.show_admission = False
 
+if "queued_question" not in st.session_state:
+    st.session_state.queued_question = None
+
 # Home button — visible whenever a conversation is in progress
 if st.session_state.messages or st.session_state.show_syllabus or st.session_state.show_admission:
-    if st.button("🏠 Home", key="home_btn_top"):
+    nav_left, nav_right = st.columns([1, 4])
+    with nav_left:
+        go_home = st.button("← Back to home", key="home_btn_top")
+    if go_home:
         st.session_state.messages = []
         st.session_state.show_syllabus = False
         st.session_state.show_admission = False
@@ -397,13 +827,16 @@ if st.session_state.messages or st.session_state.show_syllabus or st.session_sta
 # ---------------------------------------------------------
 
 if st.session_state.show_syllabus:
-    st.markdown('<div class="hero-heading">📘 Download Syllabus</div>', unsafe_allow_html=True)
+    st.markdown('<div class="view-panel"><div class="hero-heading">📘 Download Syllabus</div><p class="welcome-copy">Choose your semester and branch to get the correct PDF.</p></div>', unsafe_allow_html=True)
 
-    semester = st.selectbox("Select Semester", [1, 2, 3, 4, 5, 6])
+    syllabus_col1, syllabus_col2 = st.columns(2)
+    with syllabus_col1:
+        semester = st.selectbox("Select Semester", [1, 2, 3, 4, 5, 6])
 
     branch = None
     if semester >= 3:
-        branch = st.selectbox("Select Branch", ["CSE", "Civil"])
+        with syllabus_col2:
+            branch = st.selectbox("Select Branch", ["CSE", "Civil"])
 
     file_path = get_syllabus_path(semester, branch)
 
@@ -423,22 +856,73 @@ if st.session_state.show_syllabus:
 # ---------------------------------------------------------
 
 if st.session_state.show_admission:
-    st.markdown('<div class="hero-heading">🎓 Admission Inquiry Form</div>', unsafe_allow_html=True)
+    with st.container(border=True):
+        admission_copy_col, admission_animation_col = st.columns([4, 1])
+
+        with admission_copy_col:
+            st.markdown(
+                '''<div class="admission-hero-copy">
+                    <div class="hero-heading">🎓 Admission Inquiry Form</div>
+                    <p class="welcome-copy">Share your details and the college team
+                    will contact you about the next steps and required documents.</p>
+                </div>''',
+                unsafe_allow_html=True
+            )
+
+        with admission_animation_col:
+            render_ai_motion(126, "ai_motion_admission")
+
     st.caption(
         "Fill this form to express interest in admission. Our college staff will "
         "contact you for the next steps and required documents."
     )
 
     with st.form("admission_form", clear_on_submit=True):
-        full_name = st.text_input("Full Name *")
-        mobile = st.text_input("Mobile Number *")
-        email = st.text_input("Email Address")
-        course = st.selectbox("Course *", ["Computer Science Engineering", "Civil and Environmental Engineering"])
-        entry_type = st.selectbox("Admission Type *", ["Regular (1st Year)", "Lateral Entry"])
-        qualification = st.selectbox(
-            "Highest Qualification *",
-            ["High School (10th)", "Intermediate (12th)", "ITI", "Diploma", "Graduate", "Other"]
-        )
+        form_col1, form_col2 = st.columns(2)
+
+        with form_col1:
+            full_name = st.text_input(
+                "Full Name *",
+                placeholder="Enter your full name"
+            )
+
+            email = st.text_input(
+                "Email Address",
+                placeholder="name@example.com"
+            )
+
+            entry_type = st.selectbox(
+                "Admission Type *",
+                ["Regular (1st Year)", "Lateral Entry"]
+            )
+
+        with form_col2:
+            mobile = st.text_input(
+                "Mobile Number *",
+                placeholder="10-digit mobile number",
+                max_chars=10
+            )
+
+            course = st.selectbox(
+                "Course *",
+                [
+                    "Computer Science Engineering",
+                    "Civil and Environmental Engineering"
+                ]
+            )
+
+            qualification = st.selectbox(
+                "Highest Qualification *",
+                [
+                    "High School (10th)",
+                    "Intermediate (12th)",
+                    "ITI",
+                    "Diploma",
+                    "Graduate",
+                    "Other"
+                ]
+            )
+
         message = st.text_area("Message (optional)")
 
         submitted = st.form_submit_button("Submit Application")
@@ -446,8 +930,9 @@ if st.session_state.show_admission:
         if submitted:
             if not full_name or not mobile or not course:
                 st.error("Please fill all required fields marked with *")
+
             else:
-                save_admission_application({
+                application_saved = save_admission_application({
                     "name": full_name,
                     "mobile": mobile,
                     "email": email,
@@ -456,64 +941,109 @@ if st.session_state.show_admission:
                     "qualification": qualification,
                     "message": message,
                 })
-                st.success("✅ Your application has been submitted! The college will contact you soon.")
 
+                if application_saved:
+                    st.toast("Application submitted successfully!", icon="✅")
+                    st.success(
+                        "✅ Your application has been submitted! "
+                        "The college will contact you soon."
+                    )
+                else:
+                    st.error(
+                        "Application submit nahi ho payi. "
+                        "Please check the MongoDB connection and try again."
+                    )
 # ---------------------------------------------------------
 # Hero + suggested prompt cards (shown only before first message)
 # ---------------------------------------------------------
 
-clicked_suggestion = None
+clicked_suggestion = st.session_state.queued_question
+st.session_state.queued_question = None
 
 if not st.session_state.messages and not st.session_state.show_syllabus and not st.session_state.show_admission:
-    st.markdown('<div class="hero-heading">How Can I Help You Today?</div>', unsafe_allow_html=True)
-    st.markdown('<div class="section-label">Recommended Prompts</div>', unsafe_allow_html=True)
+    with st.container(border=True):
+        hero_copy_col, hero_orb_col = st.columns([3, 1.1])
 
-    prompts = [
-        ("🎓", "Admission Process", "How do I get admission?"),
-        ("💰", "Fee Details", "What is the annual fee?"),
-        ("📚", "Courses Offered", "What courses are offered?"),
-        ("📞", "Contact Info", "How can I contact the college?"),
-    ]
-
-    col1, col2 = st.columns(2)
-    cols = [col1, col2]
-    colors = ["#34d399", "#a78bfa", "#f472b6", "#5eead4"]
-
-    for i, (icon, label, question) in enumerate(prompts):
-        with cols[i % 2]:
+        with hero_copy_col:
             st.markdown(
-                f"""<div class="prompt-card" style="background-color:{colors[i]};">
-                        <div>{icon} {label}</div>
-                        <div class="desc">Ask about {label.lower()}</div>
-                    </div>""",
+                '''<div class="lottie-hero-copy">
+                    <div class="hero-eyebrow">👋 Welcome to UGIP Chaunaliya</div>
+                    <h1>Hello! How can I help you today?</h1>
+                    <p>Ask me about admissions, courses, fees, eligibility, syllabus,
+                    campus facilities or any other college information.</p>
+                </div>''',
                 unsafe_allow_html=True
             )
-            if st.button(f"Use this", key=f"chip_{i}"):
+
+        with hero_orb_col:
+            render_ai_motion(168, "ai_motion_home")
+    st.markdown('<div class="quick-panel"><div class="quick-title">Popular Questions</div></div>', unsafe_allow_html=True)
+
+    prompts = [
+        ("🎓 Admission\nProcess", "How do I get admission?", "Learn admission steps", "chat"),
+        ("📚 Courses\nOffered", "What courses are offered?", "Explore diploma programmes", "chat"),
+        ("₹ Fee\nStructure", "What is the annual fee?", "Check available fee information", "chat"),
+        ("✅ Eligibility\nCriteria", "What are the eligibility criteria for admission?", "Check admission eligibility", "chat"),
+        ("📘 Download\nSyllabus", None, "Select and download syllabus", "syllabus"),
+        ("📞 Contact\nInformation", "How can I contact the college?", "Get college contact details", "chat"),
+    ]
+
+    prompt_cols = st.columns(6)
+
+    for i, (label, question, help_text, action) in enumerate(prompts):
+        with prompt_cols[i]:
+            if st.button(label, key=f"chip_{i}", help=help_text, use_container_width=True):
+                if action == "syllabus":
+                    st.session_state.show_syllabus = True
+                    st.rerun()
                 clicked_suggestion = question
 
-    # Syllabus card — full width, opens the syllabus selection UI instead of chatting
-    st.markdown(
-        """<div class="prompt-card" style="background-color:#fbbf24;">
-                <div>📘 Syllabus</div>
-                <div class="desc">Download semester-wise syllabus PDF</div>
-            </div>""",
-        unsafe_allow_html=True
-    )
-    if st.button("Use this", key="chip_syllabus"):
-        st.session_state.show_syllabus = True
-        st.rerun()
+    st.markdown('<div class="section-label">Student services</div>', unsafe_allow_html=True)
+    service_col1, service_col2 = st.columns(2)
+    with service_col1:
+        if st.button("📘 Download Semester Syllabus", key="chip_syllabus", use_container_width=True):
+            st.session_state.show_syllabus = True
+            st.rerun()
+    with service_col2:
+        if st.button("📝 Submit Admission Inquiry", key="chip_admission", use_container_width=True):
+            st.session_state.show_admission = True
+            st.rerun()
 
-    # Admission form card
-    st.markdown(
-        """<div class="prompt-card" style="background-color:#fb7185;">
-                <div>📝 Apply for Admission</div>
-                <div class="desc">Fill the admission inquiry form</div>
-            </div>""",
-        unsafe_allow_html=True
-    )
-    if st.button("Use this", key="chip_admission"):
-        st.session_state.show_admission = True
-        st.rerun()
+    with st.container(border=True):
+        welcome_animation_col, welcome_message_col = st.columns([1, 5])
+
+        with welcome_animation_col:
+            render_lottie(
+                welcome_bot_animation,
+                height=92,
+                key="welcome_bot_animation"
+            )
+
+        with welcome_message_col:
+            st.markdown(
+                '''<div class="assistant-copy-card">
+                    <div class="assistant-label">AI Assistant</div>
+                    <p>Hi! I can help you with admissions, courses, fees, syllabus
+                    and contact information. What would you like to know?</p>
+                </div>''',
+                unsafe_allow_html=True
+            )
+
+if st.session_state.messages and not st.session_state.show_syllabus and not st.session_state.show_admission:
+    with st.container(border=True):
+        conversation_copy_col, conversation_orb_col = st.columns([5, 1])
+
+        with conversation_copy_col:
+            st.markdown(
+                '''<div class="conversation-header-copy">
+                    <div class="conversation-title">AI College Assistant</div>
+                    <p>Ask a follow-up question or continue your current conversation.</p>
+                </div>''',
+                unsafe_allow_html=True
+            )
+
+        with conversation_orb_col:
+            render_ai_motion(82, "ai_motion_chat_header")
 
 # Display previous messages
 for msg in st.session_state.messages:
@@ -524,7 +1054,7 @@ for msg in st.session_state.messages:
             st.caption(f"📄 Source: {', '.join(msg['sources'])}")
 
 # Chat input box
-typed_question = st.chat_input("Type here...")
+typed_question = st.chat_input("Ask about admission, fees, courses, syllabus…")
 user_question = typed_question or clicked_suggestion
 
 if user_question:
@@ -565,16 +1095,79 @@ st.markdown(
 # ---------------------------------------------------------
 
 with st.sidebar:
-    st.header("Options")
-    if st.button("🏠 Home / Clear conversation"):
+    render_lottie(
+        live_chatbot_animation,
+        height=105,
+        width=128,
+        key="sidebar_live_chatbot"
+    )
+
+    st.markdown(
+        '''<div class="sidebar-brand">
+            <div class="sidebar-logo">🎓</div>
+            <div><div class="sidebar-name">UGIP CHAUNALIYA</div>
+            <div class="sidebar-sub">AI Enquiry Assistant</div></div>
+        </div>''',
+        unsafe_allow_html=True
+    )
+
+    if st.button("⌂  Home", key="nav_home", use_container_width=True):
         st.session_state.messages = []
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.queued_question = None
         st.rerun()
 
-    st.divider()
-    st.subheader("🔐 Admin Panel")
-    admin_pass = st.text_input("Enter admin password", type="password")
+    if st.button("✦  New Enquiry", key="nav_new", use_container_width=True):
+        st.session_state.messages = []
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.queued_question = None
+        st.rerun()
 
-    if admin_pass == os.getenv("ADMIN_PASSWORD"):
+    if st.button("▣  Courses", key="nav_courses", use_container_width=True):
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.queued_question = "What courses are offered by the college?"
+        st.rerun()
+
+    if st.button("🎓  Admissions", key="nav_admission", use_container_width=True):
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = True
+        st.rerun()
+
+    if st.button("₹  Fee Structure", key="nav_fees", use_container_width=True):
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.queued_question = "What is the fee structure of the college?"
+        st.rerun()
+
+    if st.button("📘  Syllabus", key="nav_syllabus", use_container_width=True):
+        st.session_state.show_admission = False
+        st.session_state.show_syllabus = True
+        st.rerun()
+
+    if st.button("☎  Contact Us", key="nav_contact", use_container_width=True):
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.queued_question = "How can I contact the college?"
+        st.rerun()
+
+    st.markdown('<div class="sidebar-section">Current session</div>', unsafe_allow_html=True)
+    if st.session_state.messages:
+        st.caption(f"💬 {len(st.session_state.messages) // 2} question(s) in this conversation")
+    else:
+        st.caption("No questions asked yet")
+
+    st.markdown(
+        '<div class="sidebar-help"><b>Need help?</b><br>Choose a menu option or type your question in the chat box.</div>',
+        unsafe_allow_html=True
+    )
+
+    with st.expander("🔐 Admin access"):
+        admin_pass = st.text_input("Password", type="password", placeholder="Enter admin password")
+
+    if admin_pass and admin_pass == os.getenv("ADMIN_PASSWORD"):
         st.success("Access granted")
 
         tab1, tab2 = st.tabs(["💬 Chat Logs", "📝 Admissions"])
