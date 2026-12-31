@@ -1,0 +1,26 @@
+name: Keep MongoDB Alive
+
+on:
+  schedule:
+    # Har Sunday subah 10:00 AM IST (04:30 UTC) ko run hoga
+    - cron: '30 4 * * 0'
+  workflow_dispatch: # Manual test ke liye
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install pymongo
+        run: pip install pymongo certifi
+
+      - name: Ping MongoDB Atlas
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+        run: |
+          python -c "
+          import os, certifi
+          from pymongo import MongoClient
+          client = MongoClient(os.environ['MONGODB_URI'], tls=True, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=10000)
+          client.admin.command('ping')
+          print('MongoDB ping successful!')
+          "
