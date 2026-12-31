@@ -1,8 +1,10 @@
 import os
 import json
 import base64
+import re
 import time
 from datetime import datetime
+from uuid import uuid4
 
 import streamlit as st
 import pandas as pd
@@ -29,12 +31,42 @@ load_dotenv()
 
 MEMORY_SIZE = 3
 SYLLABUS_DIR = "syllabus"
+NOTES_DIR = "notes"
+PAPERS_DIR = "papers"
+
+os.makedirs(SYLLABUS_DIR, exist_ok=True)
+os.makedirs(NOTES_DIR, exist_ok=True)
+os.makedirs(PAPERS_DIR, exist_ok=True)
+
 LIVE_CHATBOT_ANIMATION = "Live chatbot.json"
 WELCOME_BOT_ANIMATION = "t5d42NEZJZ.json"
 AI_MOTION_ANIMATION = "ai motion.json"
 AI_MOTION_GIF = "ai_motion_gray.gif"
 AI_MOTION_TRANSPARENT = "ai_motion_transparent.webp"
 ADMIN_SESSION_TIMEOUT_SECONDS = 10 * 60
+ADMISSION_SESSION = "2026-27"
+GREETING_MESSAGE = (
+    "Hello! 👋 Please choose an option below, or type your own question "
+    "about UGIP Chaunaliya."
+)
+GREETINGS = {
+    "hi",
+    "hii",
+    "hiii",
+    "hlo",
+    "hello",
+    "hey",
+    "hey there",
+    "hi there",
+    "hi bot",
+    "hello bot",
+    "namaste",
+    "namaskar",
+    "नमस्ते",
+    "good morning",
+    "good afternoon",
+    "good evening",
+}
 
 
 @st.cache_resource
@@ -63,8 +95,22 @@ def get_admissions_collection():
     return db["admission_applications"]
 
 
+@st.cache_resource
+def get_resources_collection():
+    client = MongoClient(
+        os.getenv("MONGODB_URI"),
+        tls=True,
+        tlsCAFile=certifi.where(),
+        serverSelectionTimeoutMS=5000
+    )
+
+    db = client["ugip_chatbot"]
+    return db["resources"]
+
+
 chat_logs_collection = get_mongo_collection()
 admissions_collection = get_admissions_collection()
+resources_collection = get_resources_collection()
 
 
 @st.cache_resource
@@ -158,6 +204,7 @@ def render_ai_motion(width: int, fallback_key: str):
             key=fallback_key,
         )
 
+
 def extract_text(response_content) -> str:
     if isinstance(response_content, str):
         return response_content.strip()
@@ -183,6 +230,17 @@ def format_chat_history(history) -> str:
         lines.append(f"User: {turn['question']}")
         lines.append(f"Bot: {turn['answer']}")
     return "\n".join(lines)
+
+
+def is_greeting(message: str) -> bool:
+    """Returns True only when the complete message is a simple greeting."""
+    normalized = re.sub(
+        r"[^a-z0-9\u0900-\u097f\s]",
+        "",
+        message.lower(),
+    )
+    normalized = " ".join(normalized.split())
+    return normalized in GREETINGS
 
 
 def build_prompt(context: str, question: str, history) -> str:
@@ -232,24 +290,100 @@ def get_syllabus_path(semester: int, branch: str = None) -> str:
     return os.path.join(SYLLABUS_DIR, f"{branch}_Sem{semester}.pdf")
 
 
-def save_admission_application(data: dict):
+def save_uploaded_pdf(uploaded_file, target_dir: str, filename: str) -> str:
+    """Saves an uploaded PDF to disk and returns the file path."""
+    os.makedirs(target_dir, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", filename)
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name += ".pdf"
+    file_path = os.path.join(target_dir, safe_name)
+    with open(file_path, "wb") as f:
+        f.write(uploaded_file.getbuffer())
+    return file_path
+
+
+def save_resource_record(
+    category: str,
+    title: str,
+    semester: int,
+    branch: str,
+    subject: str,
+    file_path: str,
+    year: str = ""
+) -> bool:
+    """Saves Notes or Papers metadata in MongoDB."""
+    now = datetime.now()
+    try:
+        resources_collection.insert_one({
+            "resource_id": f"{category[:3].upper()}-{now:%Y%m%d}-{uuid4().hex[:6].upper()}",
+            "category": category,  # "notes" or "papers"
+            "title": title.strip(),
+            "semester": int(semester),
+            "branch": branch if int(semester) >= 3 else "Common",
+            "subject": subject.strip(),
+            "year": year.strip(),
+            "file_name": os.path.basename(file_path),
+            "file_path": file_path,
+            "uploaded_at": now.strftime("%d/%b/%Y %H:%M"),
+            "sort_key": now,
+        })
+        return True
+    except PyMongoError as error:
+        print(f"MongoDB resource save failed: {error}")
+        return False
+
+
+def delete_resource_record(resource_id: str, file_path: str) -> bool:
+    """Deletes file from disk and metadata from MongoDB."""
+    try:
+        if file_path and os.path.isfile(file_path):
+            os.remove(file_path)
+        resources_collection.delete_one({"resource_id": resource_id})
+        return True
+    except Exception as error:
+        print(f"Delete resource failed: {error}")
+        return False
+
+
+def save_admission_application(data: dict) -> tuple[str, str]:
     """
-    Admission application ko MongoDB mein safely save karta hai.
+    Saves a spot-counselling seat request and blocks duplicate requests.
+
+    Returns (status, application_id), where status is saved, duplicate,
+    or error.
     """
     now = datetime.now()
+    normalized_mobile = "".join(filter(str.isdigit, data.get("mobile", "")))
+    application_id = f"UGIP-{now:%Y%m%d}-{uuid4().hex[:6].upper()}"
 
+    data["mobile"] = normalized_mobile
+    data["application_id"] = application_id
+    data["admission_session"] = ADMISSION_SESSION
+    data["status"] = "Pending verification"
     data["date"] = now.strftime("%d/%b/%Y")
     data["time"] = now.strftime("%H:%M:%S")
     data["sort_key"] = now
 
     try:
+        existing_application = admissions_collection.find_one(
+            {
+                "mobile": normalized_mobile,
+                "course": data.get("course"),
+                "admission_session": ADMISSION_SESSION,
+            },
+            {"_id": 0, "application_id": 1},
+        )
+
+        if existing_application:
+            return "duplicate", existing_application.get("application_id", "")
+
         admissions_collection.insert_one(data)
-        return True
+        return "saved", application_id
 
     except PyMongoError as error:
         print(f"MongoDB admission save failed: {error}")
-        return False
-    
+        return "error", ""
+
 
 def log_interaction(question: str, answer: str, sources: list[str]):
     """
@@ -273,7 +407,7 @@ def log_interaction(question: str, answer: str, sources: list[str]):
     except PyMongoError as error:
         print(f"MongoDB chat logging failed: {error}")
         return False
-    
+
 
 def get_answer(question: str, history) -> tuple[str, list[str]]:
     documents = retriever.invoke(question)
@@ -484,8 +618,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Final portal-theme overrides. Kept separate so Streamlit-version-specific
-# selectors can be adjusted without touching the base component styles.
+# Final portal-theme overrides.
 st.markdown("""
 <style>
     :root {
@@ -800,15 +933,24 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-# Initialize chat history in session state (persists during the session)
+# Initialize chat history in session state
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 if "show_syllabus" not in st.session_state:
     st.session_state.show_syllabus = False
 
+if "show_notes" not in st.session_state:
+    st.session_state.show_notes = False
+
+if "show_papers" not in st.session_state:
+    st.session_state.show_papers = False
+
 if "show_admission" not in st.session_state:
     st.session_state.show_admission = False
+
+if "show_guided_menu" not in st.session_state:
+    st.session_state.show_guided_menu = False
 
 if "queued_question" not in st.session_state:
     st.session_state.queued_question = None
@@ -861,8 +1003,14 @@ if hasattr(st, "fragment"):
 elif expire_admin_session_if_needed():
     st.rerun()
 
-# Home button — visible whenever a conversation is in progress
-if st.session_state.messages or st.session_state.show_syllabus or st.session_state.show_admission:
+# Home button — visible whenever a conversation or service view is open
+if (
+    st.session_state.messages
+    or st.session_state.show_syllabus
+    or st.session_state.show_notes
+    or st.session_state.show_papers
+    or st.session_state.show_admission
+):
     nav_left, nav_right = st.columns([1, 4])
     with nav_left:
         go_home = st.button("← Back to home", key="home_btn_top")
@@ -870,7 +1018,11 @@ if st.session_state.messages or st.session_state.show_syllabus or st.session_sta
         reset_admin_session()
         st.session_state.messages = []
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
         st.session_state.show_admission = False
+        st.session_state.show_guided_menu = False
+        st.session_state.queued_question = None
         st.rerun()
 
 # ---------------------------------------------------------
@@ -903,7 +1055,86 @@ if st.session_state.show_syllabus:
         st.warning("Syllabus for this selection is not available yet.")
 
 # ---------------------------------------------------------
-# Admission inquiry form
+# Notes download section
+# ---------------------------------------------------------
+
+if st.session_state.show_notes:
+    st.markdown('<div class="view-panel"><div class="hero-heading">📓 Download Notes</div><p class="welcome-copy">Filter by semester and branch to download subject notes.</p></div>', unsafe_allow_html=True)
+
+    nc1, nc2 = st.columns(2)
+    with nc1:
+        filter_sem = st.selectbox("Select Semester", [1, 2, 3, 4, 5, 6], key="stu_note_sem")
+    filter_branch = "Common"
+    if filter_sem >= 3:
+        with nc2:
+            filter_branch = st.selectbox("Select Branch", ["CSE", "Civil"], key="stu_note_branch")
+
+    notes = list(resources_collection.find({
+        "category": "notes",
+        "semester": filter_sem,
+        "branch": filter_branch,
+    }).sort("sort_key", -1))
+
+    if notes:
+        for item in notes:
+            fp = item.get("file_path", "")
+            if os.path.isfile(fp):
+                with st.container(border=True):
+                    st.markdown(f"**{item['title']}**  \nSubject: {item['subject']} • Uploaded: {item['uploaded_at']}")
+                    with open(fp, "rb") as f:
+                        st.download_button(
+                            label=f"⬇️ Download {item['title']} (PDF)",
+                            data=f,
+                            file_name=item.get("file_name", "notes.pdf"),
+                            mime="application/pdf",
+                            key=f"dl_note_{item['resource_id']}",
+                        )
+    else:
+        st.info("No notes available for this selection yet.")
+
+# ---------------------------------------------------------
+# Previous year papers download section
+# ---------------------------------------------------------
+
+if st.session_state.show_papers:
+    st.markdown('<div class="view-panel"><div class="hero-heading">📄 Previous Year Papers</div><p class="welcome-copy">Filter by semester and branch to download exam papers.</p></div>', unsafe_allow_html=True)
+
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        p_filter_sem = st.selectbox("Select Semester", [1, 2, 3, 4, 5, 6], key="stu_paper_sem")
+    p_filter_branch = "Common"
+    if p_filter_sem >= 3:
+        with pc2:
+            p_filter_branch = st.selectbox("Select Branch", ["CSE", "Civil"], key="stu_paper_branch")
+
+    papers = list(resources_collection.find({
+        "category": "papers",
+        "semester": p_filter_sem,
+        "branch": p_filter_branch,
+    }).sort("sort_key", -1))
+
+    if papers:
+        for item in papers:
+            fp = item.get("file_path", "")
+            if os.path.isfile(fp):
+                with st.container(border=True):
+                    st.markdown(
+                        f"**{item['title']}** ({item.get('year', 'N/A')})  \n"
+                        f"Subject: {item['subject']} • Uploaded: {item['uploaded_at']}"
+                    )
+                    with open(fp, "rb") as f:
+                        st.download_button(
+                            label=f"⬇️ Download {item['title']} (PDF)",
+                            data=f,
+                            file_name=item.get("file_name", "paper.pdf"),
+                            mime="application/pdf",
+                            key=f"dl_paper_{item['resource_id']}",
+                        )
+    else:
+        st.info("No previous year papers available for this selection yet.")
+
+# ---------------------------------------------------------
+# Spot-counselling registration form
 # ---------------------------------------------------------
 
 if st.session_state.show_admission:
@@ -913,9 +1144,10 @@ if st.session_state.show_admission:
         with admission_copy_col:
             st.markdown(
                 '''<div class="admission-hero-copy">
-                    <div class="hero-heading">🎓 Admission Inquiry Form</div>
-                    <p class="welcome-copy">Share your details and the college team
-                    will contact you about the next steps and required documents.</p>
+                    <div class="hero-heading">🎓 Spot Counselling Registration</div>
+                    <p class="welcome-copy">Submit a provisional seat request for
+                    spot counselling. The college team will verify availability
+                    and contact you about the next steps.</p>
                 </div>''',
                 unsafe_allow_html=True
             )
@@ -924,8 +1156,8 @@ if st.session_state.show_admission:
             render_ai_motion(126, "ai_motion_admission")
 
     st.caption(
-        "Fill this form to express interest in admission. Our college staff will "
-        "contact you for the next steps and required documents."
+        "This registration records a seat request only. Admission is confirmed "
+        "only after college verification, counselling and document checks."
     )
 
     with st.form("admission_form", clear_on_submit=True):
@@ -945,6 +1177,11 @@ if st.session_state.show_admission:
             entry_type = st.selectbox(
                 "Admission Type *",
                 ["Regular (1st Year)", "Lateral Entry"]
+            )
+
+            counselling_mode = st.selectbox(
+                "Preferred Counselling Mode *",
+                ["Online / Virtual", "On-campus"]
             )
 
         with form_col2:
@@ -975,35 +1212,70 @@ if st.session_state.show_admission:
             )
 
         message = st.text_area("Message (optional)")
+        consent = st.checkbox(
+            "I agree that the college may use these details to contact me "
+            "about admission and spot counselling. *"
+        )
 
-        submitted = st.form_submit_button("Submit Application")
+        submitted = st.form_submit_button("Register for Spot Counselling")
 
         if submitted:
+            full_name = full_name.strip()
+            mobile = mobile.strip()
+            email = email.strip()
+            message = message.strip()
+
             if not full_name or not mobile or not course:
                 st.error("Please fill all required fields marked with *")
 
+            elif not mobile.isdigit() or len(mobile) != 10:
+                st.error("Please enter a valid 10-digit mobile number.")
+
+            elif email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                st.error("Please enter a valid email address or leave it blank.")
+
+            elif not consent:
+                st.error("Please accept the consent checkbox to continue.")
+
             else:
-                application_saved = save_admission_application({
+                application_status, application_id = save_admission_application({
                     "name": full_name,
                     "mobile": mobile,
                     "email": email,
                     "course": course,
                     "type": entry_type,
+                    "counselling_mode": counselling_mode,
                     "qualification": qualification,
                     "message": message,
+                    "consent_given": consent,
+                    "registration_source": "UGIP AI Chatbot",
                 })
 
-                if application_saved:
-                    st.toast("Application submitted successfully!", icon="✅")
+                if application_status == "saved":
+                    st.toast("Spot counselling request registered!", icon="✅")
                     st.success(
-                        "✅ Your application has been submitted! "
-                        "The college will contact you soon."
+                        f"✅ Registration successful. Your Application ID is "
+                        f"**{application_id}**. The college will contact you "
+                        "after checking seat availability."
                     )
+
+                elif application_status == "duplicate":
+                    duplicate_reference = (
+                        f" Application ID: **{application_id}**."
+                        if application_id else ""
+                    )
+                    st.warning(
+                        "A spot-counselling request for this mobile number and "
+                        f"course already exists for {ADMISSION_SESSION}."
+                        f"{duplicate_reference}"
+                    )
+
                 else:
                     st.error(
-                        "Application submit nahi ho payi. "
+                        "Registration submit nahi ho payi. "
                         "Please check the MongoDB connection and try again."
                     )
+
 # ---------------------------------------------------------
 # Hero + suggested prompt cards (shown only before first message)
 # ---------------------------------------------------------
@@ -1011,7 +1283,15 @@ if st.session_state.show_admission:
 clicked_suggestion = st.session_state.queued_question
 st.session_state.queued_question = None
 
-if not st.session_state.messages and not st.session_state.show_syllabus and not st.session_state.show_admission:
+is_home = (
+    not st.session_state.messages
+    and not st.session_state.show_syllabus
+    and not st.session_state.show_notes
+    and not st.session_state.show_papers
+    and not st.session_state.show_admission
+)
+
+if is_home:
     with st.container(border=True):
         hero_copy_col, hero_orb_col = st.columns([3, 1.1])
 
@@ -1021,7 +1301,7 @@ if not st.session_state.messages and not st.session_state.show_syllabus and not 
                     <div class="hero-eyebrow">👋 Welcome to UGIP Chaunaliya</div>
                     <h1>Hello! How can I help you today?</h1>
                     <p>Ask me about admissions, courses, fees, eligibility, syllabus,
-                    campus facilities or any other college information.</p>
+                    notes, papers, campus facilities or any other college information.</p>
                 </div>''',
                 unsafe_allow_html=True
             )
@@ -1045,20 +1325,46 @@ if not st.session_state.messages and not st.session_state.show_syllabus and not 
         with prompt_cols[i]:
             if st.button(label, key=f"chip_{i}", help=help_text, use_container_width=True):
                 if action == "syllabus":
+                    st.session_state.show_guided_menu = False
+                    st.session_state.show_notes = False
+                    st.session_state.show_papers = False
                     st.session_state.show_syllabus = True
                     st.rerun()
                 clicked_suggestion = question
 
     st.markdown('<div class="section-label">Student services</div>', unsafe_allow_html=True)
-    service_col1, service_col2 = st.columns(2)
+    service_col1, service_col2, service_col3, service_col4 = st.columns(4)
     with service_col1:
-        if st.button("📘 Download Semester Syllabus", key="chip_syllabus", use_container_width=True):
+        if st.button("📘 Syllabus", key="chip_syllabus", use_container_width=True):
             reset_admin_session()
+            st.session_state.show_guided_menu = False
+            st.session_state.show_notes = False
+            st.session_state.show_papers = False
             st.session_state.show_syllabus = True
             st.rerun()
     with service_col2:
-        if st.button("📝 Submit Admission Inquiry", key="chip_admission", use_container_width=True):
+        if st.button("📓 Notes", key="chip_notes", use_container_width=True):
             reset_admin_session()
+            st.session_state.show_guided_menu = False
+            st.session_state.show_syllabus = False
+            st.session_state.show_papers = False
+            st.session_state.show_notes = True
+            st.rerun()
+    with service_col3:
+        if st.button("📄 Papers", key="chip_papers", use_container_width=True):
+            reset_admin_session()
+            st.session_state.show_guided_menu = False
+            st.session_state.show_syllabus = False
+            st.session_state.show_notes = False
+            st.session_state.show_papers = True
+            st.rerun()
+    with service_col4:
+        if st.button("📝 Spot Counselling", key="chip_admission", use_container_width=True):
+            reset_admin_session()
+            st.session_state.show_guided_menu = False
+            st.session_state.show_syllabus = False
+            st.session_state.show_notes = False
+            st.session_state.show_papers = False
             st.session_state.show_admission = True
             st.rerun()
 
@@ -1076,13 +1382,19 @@ if not st.session_state.messages and not st.session_state.show_syllabus and not 
             st.markdown(
                 '''<div class="assistant-copy-card">
                     <div class="assistant-label">AI Assistant</div>
-                    <p>Hi! I can help you with admissions, courses, fees, syllabus
-                    and contact information. What would you like to know?</p>
+                    <p>Hi! I can help you with admissions, courses, fees, syllabus,
+                    notes, papers and contact information. What would you like to know?</p>
                 </div>''',
                 unsafe_allow_html=True
             )
 
-if st.session_state.messages and not st.session_state.show_syllabus and not st.session_state.show_admission:
+if (
+    st.session_state.messages
+    and not st.session_state.show_syllabus
+    and not st.session_state.show_notes
+    and not st.session_state.show_papers
+    and not st.session_state.show_admission
+):
     with st.container(border=True):
         conversation_copy_col, conversation_orb_col = st.columns([5, 1])
 
@@ -1106,6 +1418,76 @@ for msg in st.session_state.messages:
         if msg.get("sources"):
             st.caption(f"📄 Source: {', '.join(msg['sources'])}")
 
+# Guided menu shown when the user sends a simple greeting such as Hi/Hello.
+if (
+    st.session_state.show_guided_menu
+    and not st.session_state.show_syllabus
+    and not st.session_state.show_notes
+    and not st.session_state.show_papers
+    and not st.session_state.show_admission
+):
+    with st.container(border=True):
+        st.markdown("#### What would you like help with?")
+        st.caption("Choose an option below or type your own question.")
+
+        guided_options = [
+            ("🎓 Admission Process", "How do I get admission?"),
+            ("📚 Branches / Courses", "What courses are offered by the college?"),
+            ("₹ Fee Structure", "What is the fee structure of the college?"),
+            ("✅ Eligibility", "What are the eligibility criteria for admission?"),
+            ("🏫 Campus Facilities", "What facilities are available on campus?"),
+            ("☎ Contact College", "How can I contact the college?"),
+        ]
+
+        for row_start in range(0, len(guided_options), 3):
+            menu_columns = st.columns(3)
+            for column_index, (label, question) in enumerate(
+                guided_options[row_start:row_start + 3]
+            ):
+                with menu_columns[column_index]:
+                    if st.button(
+                        label,
+                        key=f"guided_menu_{row_start + column_index}",
+                        use_container_width=True,
+                    ):
+                        st.session_state.show_guided_menu = False
+                        clicked_suggestion = question
+
+        service_menu_col1, service_menu_col2, service_menu_col3, service_menu_col4 = st.columns(4)
+        with service_menu_col1:
+            if st.button("📘 Syllabus", key="guided_menu_syllabus", use_container_width=True):
+                reset_admin_session()
+                st.session_state.show_guided_menu = False
+                st.session_state.show_notes = False
+                st.session_state.show_papers = False
+                st.session_state.show_syllabus = True
+                st.rerun()
+        with service_menu_col2:
+            if st.button("📓 Notes", key="guided_menu_notes", use_container_width=True):
+                reset_admin_session()
+                st.session_state.show_guided_menu = False
+                st.session_state.show_syllabus = False
+                st.session_state.show_papers = False
+                st.session_state.show_notes = True
+                st.rerun()
+        with service_menu_col3:
+            if st.button("📄 Papers", key="guided_menu_papers", use_container_width=True):
+                reset_admin_session()
+                st.session_state.show_guided_menu = False
+                st.session_state.show_syllabus = False
+                st.session_state.show_notes = False
+                st.session_state.show_papers = True
+                st.rerun()
+        with service_menu_col4:
+            if st.button("📝 Spot Counselling", key="guided_menu_counselling", use_container_width=True):
+                reset_admin_session()
+                st.session_state.show_guided_menu = False
+                st.session_state.show_syllabus = False
+                st.session_state.show_notes = False
+                st.session_state.show_papers = False
+                st.session_state.show_admission = True
+                st.rerun()
+
 # Chat input box
 typed_question = st.chat_input("Ask about admission, fees, courses, syllabus…")
 user_question = typed_question or clicked_suggestion
@@ -1116,21 +1498,33 @@ if user_question:
         st.markdown(user_question)
     st.session_state.messages.append({"role": "user", "content": user_question})
 
-    rolling_history = []
-    temp_q = None
-    for m in st.session_state.messages[:-1]:
-        if m["role"] == "user":
-            temp_q = m["content"]
-        elif m["role"] == "assistant" and temp_q:
-            rolling_history.append({"question": temp_q, "answer": m["content"]})
-            temp_q = None
+    if is_greeting(user_question):
+        answer = GREETING_MESSAGE
+        sources = []
+        st.session_state.show_guided_menu = True
+        log_interaction(user_question, answer, sources)
 
-    with st.chat_message("assistant", avatar="🎓"):
-        with st.spinner("Thinking..."):
-            answer, sources = get_answer(user_question, rolling_history)
-        st.markdown(answer)
-        if sources:
-            st.caption(f"📄 Source: {', '.join(sources)}")
+        with st.chat_message("assistant", avatar="🎓"):
+            st.markdown(answer)
+
+    else:
+        st.session_state.show_guided_menu = False
+
+        rolling_history = []
+        temp_q = None
+        for m in st.session_state.messages[:-1]:
+            if m["role"] == "user":
+                temp_q = m["content"]
+            elif m["role"] == "assistant" and temp_q:
+                rolling_history.append({"question": temp_q, "answer": m["content"]})
+                temp_q = None
+
+        with st.chat_message("assistant", avatar="🎓"):
+            with st.spinner("Thinking..."):
+                answer, sources = get_answer(user_question, rolling_history)
+            st.markdown(answer)
+            if sources:
+                st.caption(f"📄 Source: {', '.join(sources)}")
 
     st.session_state.messages.append({
         "role": "assistant",
@@ -1169,7 +1563,10 @@ with st.sidebar:
         reset_admin_session()
         st.session_state.messages = []
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
         st.session_state.show_admission = False
+        st.session_state.show_guided_menu = False
         st.session_state.queued_question = None
         st.rerun()
 
@@ -1177,40 +1574,76 @@ with st.sidebar:
         reset_admin_session()
         st.session_state.messages = []
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
         st.session_state.show_admission = False
+        st.session_state.show_guided_menu = False
         st.session_state.queued_question = None
         st.rerun()
 
     if st.button("▣  Courses", key="nav_courses", use_container_width=True):
         reset_admin_session()
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
         st.session_state.show_admission = False
+        st.session_state.show_guided_menu = False
         st.session_state.queued_question = "What courses are offered by the college?"
         st.rerun()
 
-    if st.button("🎓  Admissions", key="nav_admission", use_container_width=True):
+    if st.button("🎓  Spot Counselling", key="nav_admission", use_container_width=True):
         reset_admin_session()
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
+        st.session_state.show_guided_menu = False
         st.session_state.show_admission = True
         st.rerun()
 
     if st.button("₹  Fee Structure", key="nav_fees", use_container_width=True):
         reset_admin_session()
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
         st.session_state.show_admission = False
+        st.session_state.show_guided_menu = False
         st.session_state.queued_question = "What is the fee structure of the college?"
         st.rerun()
 
     if st.button("📘  Syllabus", key="nav_syllabus", use_container_width=True):
         reset_admin_session()
         st.session_state.show_admission = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
+        st.session_state.show_guided_menu = False
         st.session_state.show_syllabus = True
+        st.rerun()
+
+    if st.button("📓  Notes", key="nav_notes", use_container_width=True):
+        reset_admin_session()
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.show_papers = False
+        st.session_state.show_guided_menu = False
+        st.session_state.show_notes = True
+        st.rerun()
+
+    if st.button("📄  Papers", key="nav_papers", use_container_width=True):
+        reset_admin_session()
+        st.session_state.show_syllabus = False
+        st.session_state.show_admission = False
+        st.session_state.show_notes = False
+        st.session_state.show_guided_menu = False
+        st.session_state.show_papers = True
         st.rerun()
 
     if st.button("☎  Contact Us", key="nav_contact", use_container_width=True):
         reset_admin_session()
         st.session_state.show_syllabus = False
+        st.session_state.show_notes = False
+        st.session_state.show_papers = False
         st.session_state.show_admission = False
+        st.session_state.show_guided_menu = False
         st.session_state.queued_question = "How can I contact the college?"
         st.rerun()
 
@@ -1265,7 +1698,13 @@ with st.sidebar:
                 st.rerun()
 
     if st.session_state.admin_authenticated and st.session_state.admin_panel_enabled:
-        tab1, tab2 = st.tabs(["💬 Chat Logs", "📝 Admissions"])
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+            "💬 Chat Logs",
+            "📝 Spot Counselling",
+            "📘 Syllabus",
+            "📓 Notes",
+            "📄 Papers",
+        ])
 
         with tab1:
             records = list(chat_logs_collection.find({}, {"_id": 0, "sort_key": 0}).sort("sort_key", -1))
@@ -1288,16 +1727,119 @@ with st.sidebar:
             applications = list(admissions_collection.find({}, {"_id": 0, "sort_key": 0}).sort("sort_key", -1))
             if applications:
                 df2 = pd.DataFrame(applications)
-                st.write(f"Total applications: {len(df2)}")
+                st.write(f"Total spot-counselling requests: {len(df2)}")
                 st.dataframe(df2, use_container_width=True)
 
                 csv_data2 = df2.to_csv(index=False).encode("utf-8")
                 st.download_button(
                     "⬇️ Download admissions (CSV)",
                     data=csv_data2,
-                    file_name="admission_applications.csv",
+                    file_name="spot_counselling_requests.csv",
                     mime="text/csv"
                 )
             else:
-                st.info("No admission applications yet.")
-                
+                st.info("No spot-counselling requests yet.")
+
+        with tab3:
+            st.markdown("#### Upload / Replace Syllabus PDF")
+            with st.form("admin_syllabus_form", clear_on_submit=True):
+                s_sem = st.selectbox("Semester", [1, 2, 3, 4, 5, 6], key="adm_syl_sem")
+                s_branch = st.selectbox("Branch (Sem 3–6 only)", ["CSE", "Civil"], key="adm_syl_branch")
+                s_file = st.file_uploader("Upload Syllabus PDF", type=["pdf"], key="adm_syl_file")
+                s_submit = st.form_submit_button("Save Syllabus")
+
+                if s_submit:
+                    if not s_file:
+                        st.error("Please select a PDF file.")
+                    else:
+                        target_name = (
+                            "Sem1_2_Common.pdf" if s_sem in (1, 2)
+                            else f"{s_branch}_Sem{s_sem}.pdf"
+                        )
+                        saved_path = save_uploaded_pdf(s_file, SYLLABUS_DIR, target_name)
+                        st.success(f"✅ Saved as `{os.path.basename(saved_path)}`")
+
+            st.caption("Existing syllabus files:")
+            syl_files = sorted(f for f in os.listdir(SYLLABUS_DIR) if f.lower().endswith(".pdf"))
+            if syl_files:
+                for f in syl_files:
+                    st.write(f"• `{f}`")
+            else:
+                st.info("No syllabus PDFs uploaded yet.")
+
+        with tab4:
+            st.markdown("#### Upload Notes PDF")
+            with st.form("admin_notes_form", clear_on_submit=True):
+                n_title = st.text_input("Notes Title *", placeholder="e.g. Python Unit 1 Notes")
+                n_sem = st.selectbox("Semester *", [1, 2, 3, 4, 5, 6], key="adm_note_sem")
+                n_branch = st.selectbox("Branch (Sem 3–6 only)", ["CSE", "Civil"], key="adm_note_branch")
+                n_subject = st.text_input("Subject *", placeholder="e.g. Python Programming")
+                n_file = st.file_uploader("Upload Notes PDF *", type=["pdf"], key="adm_note_file")
+                n_submit = st.form_submit_button("Add Notes")
+
+                if n_submit:
+                    if not n_title.strip() or not n_subject.strip() or not n_file:
+                        st.error("Please fill all required fields and upload a PDF.")
+                    else:
+                        fname = f"sem{n_sem}_{n_subject}_{int(time.time())}.pdf"
+                        saved_path = save_uploaded_pdf(n_file, NOTES_DIR, fname)
+                        if save_resource_record("notes", n_title, n_sem, n_branch, n_subject, saved_path):
+                            st.success("✅ Notes added successfully!")
+                            st.rerun()
+                        else:
+                            st.error("Failed to save notes metadata in MongoDB.")
+
+            st.markdown("##### Uploaded Notes")
+            notes_list = list(resources_collection.find({"category": "notes"}).sort("sort_key", -1))
+            if notes_list:
+                for item in notes_list:
+                    c1, c2 = st.columns([4, 1])
+                    with c1:
+                        st.caption(
+                            f"**{item['title']}** — Sem {item['semester']} ({item['branch']}) | {item['subject']}"
+                        )
+                    with c2:
+                        if st.button("🗑️", key=f"del_note_{item['resource_id']}", help="Delete note"):
+                            delete_resource_record(item["resource_id"], item.get("file_path", ""))
+                            st.rerun()
+            else:
+                st.info("No notes uploaded yet.")
+
+        with tab5:
+            st.markdown("#### Upload Previous Year Paper")
+            with st.form("admin_papers_form", clear_on_submit=True):
+                p_title = st.text_input("Paper Title *", placeholder="e.g. DBMS 2025 Even Sem")
+                p_sem = st.selectbox("Semester *", [1, 2, 3, 4, 5, 6], key="adm_paper_sem")
+                p_branch = st.selectbox("Branch (Sem 3–6 only)", ["CSE", "Civil"], key="adm_paper_branch")
+                p_subject = st.text_input("Subject *", placeholder="e.g. DBMS")
+                p_year = st.text_input("Exam Year *", placeholder="e.g. 2025")
+                p_file = st.file_uploader("Upload Paper PDF *", type=["pdf"], key="adm_paper_file")
+                p_submit = st.form_submit_button("Add Paper")
+
+                if p_submit:
+                    if not p_title.strip() or not p_subject.strip() or not p_year.strip() or not p_file:
+                        st.error("Please fill all required fields and upload a PDF.")
+                    else:
+                        fname = f"paper_sem{p_sem}_{p_subject}_{p_year}_{int(time.time())}.pdf"
+                        saved_path = save_uploaded_pdf(p_file, PAPERS_DIR, fname)
+                        if save_resource_record("papers", p_title, p_sem, p_branch, p_subject, saved_path, year=p_year):
+                            st.success("✅ Paper added successfully!")
+                            st.rerun()
+                        else:
+                            st.error("Failed to save paper metadata in MongoDB.")
+
+            st.markdown("##### Uploaded Papers")
+            papers_list = list(resources_collection.find({"category": "papers"}).sort("sort_key", -1))
+            if papers_list:
+                for item in papers_list:
+                    c1, c2 = st.columns([4, 1])
+                    with c1:
+                        st.caption(
+                            f"**{item['title']}** ({item.get('year', '')}) — Sem {item['semester']} ({item['branch']}) | {item['subject']}"
+                        )
+                    with c2:
+                        if st.button("🗑️", key=f"del_paper_{item['resource_id']}", help="Delete paper"):
+                            delete_resource_record(item["resource_id"], item.get("file_path", ""))
+                            st.rerun()
+            else:
+                st.info("No papers uploaded yet.")
